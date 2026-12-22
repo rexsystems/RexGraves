@@ -28,20 +28,26 @@ import java.util.logging.Level;
 
 public abstract class SqlGraveRepository implements GraveRepository {
 
-    protected static final String TABLE = "rexgraves_graves";
-
     protected final RexGraves plugin;
     protected final HikariDataSource dataSource;
+    protected final String table;
+    /** False if the table was already there, i.e. graves.yml was imported (or not wanted) long ago. */
+    private final boolean freshTable;
     private final Object saveLock = new Object();
     private final AtomicLong generations = new AtomicLong();
     private long writtenGeneration;
-    /** id -> content hash of the last committed write; null = unknown, reload ids from the DB. */
-    private Map<String, Integer> writtenRows;
+    /**
+     * Rows this server loaded or wrote: id -> content hash of the last committed write (null = rewrite it).
+     * Only these are ever deleted. Rows that could not be read, or that belong to another server
+     * using the same table, stay in the database.
+     */
+    private Map<String, Integer> ownRows = new HashMap<>();
 
-    protected SqlGraveRepository(RexGraves plugin, HikariDataSource dataSource) {
+    protected SqlGraveRepository(RexGraves plugin, HikariDataSource dataSource, String table) {
         this.plugin = plugin;
         this.dataSource = dataSource;
-        createTable();
+        this.table = table;
+        this.freshTable = createTable();
     }
 
     protected abstract String upsertSql();
@@ -77,7 +83,8 @@ public abstract class SqlGraveRepository implements GraveRepository {
         return new HikariDataSource(config);
     }
 
-    private void createTable() {
+    /** @return true if the table did not exist before */
+    private boolean createTable() {
         String sql = """
                 CREATE TABLE IF NOT EXISTS %s (
                     id VARCHAR(64) PRIMARY KEY NOT NULL,
@@ -95,24 +102,62 @@ public abstract class SqlGraveRepository implements GraveRepository {
                     items LONGTEXT NOT NULL,
                     marker_uuid VARCHAR(36),
                     clickbox_uuid VARCHAR(36),
-                    hologram_uuids TEXT
+                    hologram_uuids TEXT,
+                    death_cause VARCHAR(64),
+                    killer_name VARCHAR(128),
+                    killer_id VARCHAR(36)
                 )
-                """.formatted(TABLE);
+                """.formatted(table);
         try (Connection connection = dataSource.getConnection();
              Statement statement = connection.createStatement()) {
+            boolean fresh = existingColumns(statement).isEmpty();
             statement.execute(sql);
+            if (!fresh) {
+                addMissingColumns(statement);
+            }
+            return fresh;
         } catch (SQLException e) {
             plugin.getLogger().log(Level.SEVERE, "Failed to create graves table", e);
             throw new IllegalStateException("Failed to create graves table", e);
         }
     }
 
+    /** Lowercase column names, or empty if the table does not exist. */
+    private java.util.Set<String> existingColumns(Statement statement) {
+        java.util.Set<String> columns = new java.util.HashSet<>();
+        try (ResultSet rs = statement.executeQuery("SELECT * FROM " + table + " WHERE 1 = 0")) {
+            for (int i = 1; i <= rs.getMetaData().getColumnCount(); i++) {
+                columns.add(rs.getMetaData().getColumnName(i).toLowerCase(java.util.Locale.ROOT));
+            }
+        } catch (SQLException missingTable) {
+            return columns;
+        }
+        return columns;
+    }
+
+    private void addMissingColumns(Statement statement) throws SQLException {
+        java.util.Set<String> columns = existingColumns(statement);
+        String[][] added = {{"death_cause", "VARCHAR(64)"}, {"killer_name", "VARCHAR(128)"}, {"killer_id", "VARCHAR(36)"}};
+        for (String[] column : added) {
+            if (!columns.contains(column[0])) {
+                statement.execute("ALTER TABLE " + table + " ADD COLUMN " + column[0] + " " + column[1]);
+            }
+        }
+    }
+
+    /** Runs once, when the SQL table was just created. */
     protected List<Grave> maybeImportYaml(List<Grave> existing) {
         if (!existing.isEmpty()) {
             return existing;
         }
         File yamlFile = new File(plugin.getDataFolder(), "graves.yml");
         if (!yamlFile.exists()) {
+            return existing;
+        }
+        if (!freshTable) {
+            // Importing again would bring back graves that were already looted.
+            plugin.getLogger().warning("graves.yml was not imported because the SQL table already existed. "
+                    + "Delete the file if you do not need it.");
             return existing;
         }
         try {
@@ -136,7 +181,12 @@ public abstract class SqlGraveRepository implements GraveRepository {
             if (imported.isEmpty()) {
                 return existing;
             }
-            writeRowsSync(GraveSnapshot.from(imported));
+            if (writeRowsSync(GraveSnapshot.from(imported))) {
+                File done = new File(plugin.getDataFolder(), "graves.yml.imported");
+                if (!yamlFile.renameTo(done)) {
+                    plugin.getLogger().warning("Could not rename graves.yml to " + done.getName() + ".");
+                }
+            }
             plugin.getLogger().info("Imported " + imported.size() + " grave(s) from graves.yml into SQL storage.");
             return imported;
         } catch (Exception e) {
@@ -148,19 +198,24 @@ public abstract class SqlGraveRepository implements GraveRepository {
     @Override
     public List<Grave> loadAll() {
         List<Grave> graves = new ArrayList<>();
-        String sql = "SELECT * FROM " + TABLE;
+        String sql = "SELECT * FROM " + table;
         try (Connection connection = dataSource.getConnection();
              PreparedStatement statement = connection.prepareStatement(sql);
              ResultSet rs = statement.executeQuery()) {
             while (rs.next()) {
                 try {
-                    graves.add(fromResultSet(rs));
+                    Grave grave = fromResultSet(rs);
+                    graves.add(grave);
+                    ownRows.put(grave.getId(), null);
                 } catch (Exception e) {
-                    plugin.getLogger().log(Level.WARNING, "Failed to load grave row " + rs.getString("id"), e);
+                    plugin.getLogger().log(Level.WARNING, "Failed to load grave row " + rs.getString("id")
+                            + ". It stays in the database.", e);
                 }
             }
         } catch (SQLException e) {
-            plugin.getLogger().log(Level.SEVERE, "Failed to load graves from SQL", e);
+            plugin.getLogger().log(Level.SEVERE, "Failed to load graves from SQL. They stay in the database "
+                    + "and come back after a restart with a working connection.", e);
+            return graves;
         }
         return maybeImportYaml(graves);
     }
@@ -208,30 +263,19 @@ public abstract class SqlGraveRepository implements GraveRepository {
 
     /**
      * Only upserts rows whose content changed since the last successful write and only deletes
-     * rows that disappeared. Row state is re-read from the DB after startup or a failed write.
+     * own rows that disappeared. After a failed write every row is written again.
      */
     private boolean writeRowsSync(List<GraveSnapshot> snapshots) {
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             try {
-                Map<String, Integer> known = writtenRows;
-                if (known == null) {
-                    known = new HashMap<>();
-                    try (PreparedStatement select = connection.prepareStatement("SELECT id FROM " + TABLE);
-                         ResultSet rs = select.executeQuery()) {
-                        while (rs.next()) {
-                            known.put(rs.getString(1), null);
-                        }
-                    }
-                }
-
                 Map<String, Integer> next = new HashMap<>();
                 try (PreparedStatement upsert = connection.prepareStatement(upsertSql())) {
                     boolean any = false;
                     for (GraveSnapshot row : snapshots) {
                         int hash = row.contentHash();
                         next.put(row.id, hash);
-                        Integer previous = known.get(row.id);
+                        Integer previous = ownRows.get(row.id);
                         if (previous != null && previous == hash) {
                             continue;
                         }
@@ -245,14 +289,14 @@ public abstract class SqlGraveRepository implements GraveRepository {
                 }
 
                 List<String> remove = new ArrayList<>();
-                for (String id : known.keySet()) {
+                for (String id : ownRows.keySet()) {
                     if (!next.containsKey(id)) {
                         remove.add(id);
                     }
                 }
                 if (!remove.isEmpty()) {
                     try (PreparedStatement delete = connection.prepareStatement(
-                            "DELETE FROM " + TABLE + " WHERE id = ?")) {
+                            "DELETE FROM " + table + " WHERE id = ?")) {
                         for (String id : remove) {
                             delete.setString(1, id);
                             delete.addBatch();
@@ -262,9 +306,9 @@ public abstract class SqlGraveRepository implements GraveRepository {
                 }
 
                 connection.commit();
-                writtenRows = next;
+                ownRows = next;
             } catch (SQLException e) {
-                writtenRows = null;
+                ownRows.replaceAll((id, hash) -> null);
                 connection.rollback();
                 throw e;
             } finally {
@@ -272,7 +316,6 @@ public abstract class SqlGraveRepository implements GraveRepository {
             }
             return true;
         } catch (SQLException e) {
-            writtenRows = null;
             plugin.getLogger().log(Level.SEVERE, "Failed to save graves to SQL", e);
             return false;
         }
@@ -295,6 +338,9 @@ public abstract class SqlGraveRepository implements GraveRepository {
         statement.setString(14, row.markerUuid);
         statement.setString(15, row.clickBoxUuid);
         statement.setString(16, row.hologramUuids);
+        statement.setString(17, row.deathCause);
+        statement.setString(18, row.killerName);
+        statement.setString(19, row.killerId);
     }
 
     private Grave fromResultSet(ResultSet rs) throws SQLException {
@@ -322,6 +368,10 @@ public abstract class SqlGraveRepository implements GraveRepository {
         if (location == null) {
             grave.setLocationCoords(worldName, x, y, z, yaw, pitch);
         }
+
+        String killerId = rs.getString("killer_id");
+        grave.setDeathInfo(rs.getString("death_cause"), rs.getString("killer_name"),
+                killerId == null || killerId.isBlank() ? null : UUID.fromString(killerId));
 
         String marker = rs.getString("marker_uuid");
         if (marker != null && !marker.isBlank()) {

@@ -12,7 +12,7 @@ commands:
   rexgraves:
     description: Main RexGraves command
     aliases: [rxg, graves, grave]
-    usage: /rexgraves <help|list|locate|tp|compass|reload|admin>
+    usage: /rexgraves <help|menu|list|locate|track|tp|compass|reload|admin>
 
 permissions:
   rexgraves.use:
@@ -22,7 +22,7 @@ permissions:
     description: List your graves
     default: true
   rexgraves.locate:
-    description: Locate your nearest grave
+    description: Locate and track your graves
     default: true
   rexgraves.teleport:
     description: Teleport to your graves

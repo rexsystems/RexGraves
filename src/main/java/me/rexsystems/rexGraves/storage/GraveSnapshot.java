@@ -29,6 +29,9 @@ public final class GraveSnapshot {
     public final String markerUuid;
     public final String clickBoxUuid;
     public final String hologramUuids;
+    public final String deathCause;
+    public final String killerName;
+    public final String killerId;
 
     private GraveSnapshot(Grave grave) {
         this.id = grave.getId();
@@ -49,11 +52,15 @@ public final class GraveSnapshot {
         this.hologramUuids = grave.getHologramUuids().stream()
                 .map(UUID::toString)
                 .collect(Collectors.joining(","));
+        this.deathCause = grave.getDeathCause();
+        this.killerName = grave.getKillerName();
+        this.killerId = grave.getKillerId() == null ? null : grave.getKillerId().toString();
     }
 
     public int contentHash() {
         return Objects.hash(id, ownerId, ownerName, world, x, y, z, yaw, pitch, experience,
-                createdAt, expiresAt, items, markerUuid, clickBoxUuid, hologramUuids);
+                createdAt, expiresAt, items, markerUuid, clickBoxUuid, hologramUuids,
+                deathCause, killerName, killerId);
     }
 
     public static List<GraveSnapshot> from(Collection<Grave> graves) {

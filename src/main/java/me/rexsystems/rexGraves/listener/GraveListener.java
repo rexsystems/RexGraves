@@ -1,8 +1,10 @@
 package me.rexsystems.rexGraves.listener;
 
 import me.rexsystems.rexGraves.RexGraves;
+import me.rexsystems.rexGraves.api.GraveRemoveEvent;
 import me.rexsystems.rexGraves.grave.Grave;
 import me.rexsystems.rexGraves.gui.GraveGui;
+import me.rexsystems.rexGraves.gui.GravesMenu;
 import me.rexsystems.rexGraves.util.GraveKeys;
 import me.rexsystems.rexGraves.util.MessageService;
 import org.bukkit.entity.ArmorStand;
@@ -15,28 +17,36 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
+import org.bukkit.event.inventory.ClickType;
+import org.bukkit.event.inventory.InventoryAction;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.player.PlayerArmorStandManipulateEvent;
 import org.bukkit.event.player.PlayerInteractAtEntityEvent;
 import org.bukkit.event.player.PlayerInteractEntityEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.world.EntitiesLoadEvent;
 import org.bukkit.inventory.EquipmentSlot;
+import org.bukkit.inventory.InventoryHolder;
+import org.bukkit.inventory.ItemStack;
 
-import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class GraveListener implements Listener {
 
     private final RexGraves plugin;
 
     /** Tracks pending break confirmations: player UUID -> PendingBreak */
-    private final Map<UUID, PendingBreak> pendingBreaks = new HashMap<>();
+    private final Map<UUID, PendingBreak> pendingBreaks = new ConcurrentHashMap<>();
 
     private static final long CONFIRM_TIMEOUT_MS = 5000L;
+
+    private final Map<UUID, Long> lastInteract = new ConcurrentHashMap<>();
+    private static final long INTERACT_DEBOUNCE_NANOS = 100_000_000L;
 
     public GraveListener(RexGraves plugin) {
         this.plugin = plugin;
@@ -67,6 +77,12 @@ public class GraveListener implements Listener {
             return;
         }
         event.setCancelled(true);
+        // One right click arrives as two events; only the first one counts.
+        long now = System.nanoTime();
+        Long last = lastInteract.put(player.getUniqueId(), now);
+        if (last != null && now - last < INTERACT_DEBOUNCE_NANOS) {
+            return;
+        }
         plugin.getGraveManager().openGrave(player, graveOpt.get(), player.isSneaking());
     }
 
@@ -111,7 +127,8 @@ public class GraveListener implements Listener {
                 return;
             }
             event.setCancelled(true);
-            plugin.getGraveManager().removeGrave(graveOpt.get(), true, true);
+            plugin.getGraveManager().removeGrave(graveOpt.get(), GraveRemoveEvent.Reason.EXPLODED, true);
+            plugin.getGraveManager().notifyRemoved(graveOpt.get());
             return;
         }
 
@@ -136,7 +153,8 @@ public class GraveListener implements Listener {
                 && (now - pending.timestamp) < CONFIRM_TIMEOUT_MS) {
             // Confirmed! Execute the break
             pendingBreaks.remove(playerId);
-            plugin.getGraveManager().removeGrave(grave, true, drop);
+            plugin.getGraveManager().removeGrave(grave, GraveRemoveEvent.Reason.BROKEN, drop);
+            plugin.getGraveManager().notifyRemoved(grave);
             return;
         }
 
@@ -172,16 +190,73 @@ public class GraveListener implements Listener {
         plugin.getGraveManager().handleGuiClose(player, gui);
     }
 
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    public void onInventoryClick(InventoryClickEvent event) {
-        if (event.getWhoClicked() instanceof Player player
-                && event.getView().getTopInventory().getHolder() instanceof GraveGui gui) {
-            plugin.getGraveManager().scheduleGuiSync(player, gui);
+    /** Items can be taken out of a grave, never put in: it would be a free, protected chest. */
+    @EventHandler(priority = EventPriority.LOW, ignoreCancelled = true)
+    public void onGuiClick(InventoryClickEvent event) {
+        if (!(event.getWhoClicked() instanceof Player player)) {
+            return;
+        }
+        InventoryHolder holder = event.getView().getTopInventory().getHolder();
+        if (holder instanceof GravesMenu menu) {
+            event.setCancelled(true);
+            menu.click(player, event.getRawSlot(), event.isRightClick());
+            return;
+        }
+        if (!(holder instanceof GraveGui gui)) {
+            return;
+        }
+        int slot = event.getRawSlot();
+        if (gui.isDetached() || !allowed(event, gui, player)) {
+            event.setCancelled(true);
+        }
+        if (!gui.isDetached() && gui.isTakeAll(slot)) {
+            plugin.getGraveManager().takeAllFromGui(player, gui);
         }
     }
 
+    private static boolean allowed(InventoryClickEvent event, GraveGui gui, Player player) {
+        InventoryAction action = event.getAction();
+        if (event.getRawSlot() >= event.getView().getTopInventory().getSize() || event.getRawSlot() < 0) {
+            return action != InventoryAction.MOVE_TO_OTHER_INVENTORY;
+        }
+        if (!gui.isItemSlot(event.getRawSlot())) {
+            return false;
+        }
+        if (event.getClick() == ClickType.NUMBER_KEY) {
+            return isEmpty(player.getInventory().getItem(event.getHotbarButton()));
+        }
+        if (event.getClick() == ClickType.SWAP_OFFHAND) {
+            return isEmpty(player.getInventory().getItemInOffHand());
+        }
+        return switch (action) {
+            case PICKUP_ALL, PICKUP_HALF, PICKUP_ONE, PICKUP_SOME, MOVE_TO_OTHER_INVENTORY,
+                 DROP_ALL_SLOT, DROP_ONE_SLOT, COLLECT_TO_CURSOR, CLONE_STACK, NOTHING -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean isEmpty(ItemStack item) {
+        return item == null || item.getType().isAir();
+    }
+
+    @EventHandler(priority = EventPriority.LOW, ignoreCancelled = true)
+    public void onGuiDrag(InventoryDragEvent event) {
+        InventoryHolder holder = event.getView().getTopInventory().getHolder();
+        int topSize = event.getView().getTopInventory().getSize();
+        if ((holder instanceof GraveGui || holder instanceof GravesMenu)
+                && event.getRawSlots().stream().anyMatch(slot -> slot < topSize)) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler
+    public void onQuit(PlayerQuitEvent event) {
+        lastInteract.remove(event.getPlayer().getUniqueId());
+        pendingBreaks.remove(event.getPlayer().getUniqueId());
+    }
+
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    public void onInventoryDrag(InventoryDragEvent event) {
+    public void onInventoryClick(InventoryClickEvent event) {
         if (event.getWhoClicked() instanceof Player player
                 && event.getView().getTopInventory().getHolder() instanceof GraveGui gui) {
             plugin.getGraveManager().scheduleGuiSync(player, gui);

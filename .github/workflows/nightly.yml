@@ -47,8 +47,7 @@ jobs:
         run: |
           mvn -B -ntp clean package \
             -Drevision=${{ steps.version.outputs.version }} \
-            --no-transfer-progress \
-            -DskipTests
+            --no-transfer-progress
 
       - name: Locate built JAR
         id: jar

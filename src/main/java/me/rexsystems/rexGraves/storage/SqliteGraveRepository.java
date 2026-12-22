@@ -7,7 +7,7 @@ import java.io.File;
 public final class SqliteGraveRepository extends SqlGraveRepository {
 
     public SqliteGraveRepository(RexGraves plugin) {
-        super(plugin, createSqlitePool(plugin, resolveFile(plugin)));
+        super(plugin, createSqlitePool(plugin, resolveFile(plugin)), "rexgraves_graves");
     }
 
     private static File resolveFile(RexGraves plugin) {
@@ -27,8 +27,9 @@ public final class SqliteGraveRepository extends SqlGraveRepository {
         return """
                 INSERT INTO %s (
                     id, owner_id, owner_name, world, x, y, z, yaw, pitch,
-                    experience, created_at, expires_at, items, marker_uuid, clickbox_uuid, hologram_uuids
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    experience, created_at, expires_at, items, marker_uuid, clickbox_uuid, hologram_uuids,
+                    death_cause, killer_name, killer_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     owner_id=excluded.owner_id,
                     owner_name=excluded.owner_name,
@@ -44,7 +45,10 @@ public final class SqliteGraveRepository extends SqlGraveRepository {
                     items=excluded.items,
                     marker_uuid=excluded.marker_uuid,
                     clickbox_uuid=excluded.clickbox_uuid,
-                    hologram_uuids=excluded.hologram_uuids
-                """.formatted(TABLE);
+                    hologram_uuids=excluded.hologram_uuids,
+                    death_cause=excluded.death_cause,
+                    killer_name=excluded.killer_name,
+                    killer_id=excluded.killer_id
+                """.formatted(table);
     }
 }

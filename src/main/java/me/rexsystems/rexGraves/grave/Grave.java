@@ -8,7 +8,9 @@ import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.inventory.ItemStack;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 public class Grave {
@@ -30,6 +32,10 @@ public class Grave {
     private UUID markerUuid;
     private UUID clickBoxUuid;
     private final List<UUID> hologramUuids = new ArrayList<>();
+    private String deathCause = "";
+    private String killerName = "";
+    private UUID killerId;
+    private final Set<Long> warned = new HashSet<>();
 
     public Grave(
             String id,
@@ -64,7 +70,7 @@ public class Grave {
     }
 
     public Location getLocation() {
-        World world = Bukkit.getWorld(worldName);
+        World world = worldName == null ? null : Bukkit.getWorld(worldName);
         if (world == null) {
             return null;
         }
@@ -161,6 +167,11 @@ public class Grave {
         return now - createdAt >= afterMillis;
     }
 
+    /** @return true the first time it is called with this value, so a warning is sent once */
+    public boolean markWarned(long seconds) {
+        return warned.add(seconds);
+    }
+
     public long remainingMillis(long now) {
         if (neverExpires()) {
             return -1L;
@@ -188,6 +199,27 @@ public class Grave {
             }
         }
         return true;
+    }
+
+    /** Readable death cause, e.g. "Fall". Empty for graves made before 1.1.0 or imported ones. */
+    public String getDeathCause() {
+        return deathCause;
+    }
+
+    /** Name of the player or mob that made the kill, or empty. */
+    public String getKillerName() {
+        return killerName;
+    }
+
+    /** Only set when the killer was a player. */
+    public UUID getKillerId() {
+        return killerId;
+    }
+
+    public void setDeathInfo(String cause, String killerName, UUID killerId) {
+        this.deathCause = cause == null ? "" : cause;
+        this.killerName = killerName == null ? "" : killerName;
+        this.killerId = killerId;
     }
 
     public UUID getMarkerUuid() {
@@ -230,6 +262,9 @@ public class Grave {
         section.set("experience", experience);
         section.set("created-at", createdAt);
         section.set("expires-at", expiresAt);
+        section.set("death-cause", deathCause.isEmpty() ? null : deathCause);
+        section.set("killer-name", killerName.isEmpty() ? null : killerName);
+        section.set("killer-id", killerId == null ? null : killerId.toString());
         section.set("items", getSerializedItems());
         section.set("marker-uuid", markerUuid == null ? null : markerUuid.toString());
         section.set("clickbox-uuid", clickBoxUuid == null ? null : clickBoxUuid.toString());
@@ -270,6 +305,10 @@ public class Grave {
             grave.yaw = yaw;
             grave.pitch = pitch;
         }
+
+        String killerId = section.getString("killer-id");
+        grave.setDeathInfo(section.getString("death-cause"), section.getString("killer-name"),
+                killerId == null || killerId.isBlank() ? null : UUID.fromString(killerId));
 
         String marker = section.getString("marker-uuid");
         if (marker != null && !marker.isBlank()) {

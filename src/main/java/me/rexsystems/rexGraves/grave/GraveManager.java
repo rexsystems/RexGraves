@@ -1,22 +1,28 @@
 package me.rexsystems.rexGraves.grave;
 
 import me.rexsystems.rexGraves.RexGraves;
+import me.rexsystems.rexGraves.api.GraveCreateEvent;
+import me.rexsystems.rexGraves.api.GraveOpenEvent;
+import me.rexsystems.rexGraves.api.GraveRemoveEvent;
 import me.rexsystems.rexGraves.gui.GraveGui;
 import me.rexsystems.rexGraves.storage.GraveRepository;
 import me.rexsystems.rexGraves.storage.GraveRepositoryFactory;
 import me.rexsystems.rexGraves.util.GraveKeys;
 import me.rexsystems.rexGraves.util.LocationUtil;
 import me.rexsystems.rexGraves.util.MessageService;
+import me.rexsystems.rexGraves.util.DeathInfo;
 import me.rexsystems.rexGraves.util.ExperienceUtils;
+import me.rexsystems.rexGraves.util.PermissionLimits;
 import me.rexsystems.rexGraves.util.SchedulerUtils;
+import me.rexsystems.rexGraves.util.Sounds;
 import me.rexsystems.rexGraves.util.TimeFormat;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.Particle;
-import org.bukkit.Sound;
 import org.bukkit.entity.ArmorStand;
 import org.bukkit.entity.Entity;
+import org.bukkit.entity.ExperienceOrb;
 import org.bukkit.entity.Interaction;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.TextDisplay;
@@ -43,7 +49,8 @@ public class GraveManager {
     private final GraveHologram hologram;
     private final Map<String, Grave> graves = new ConcurrentHashMap<>();
     private final Map<UUID, String> markerIndex = new ConcurrentHashMap<>();
-    private final java.util.Set<String> lockedGraves = ConcurrentHashMap.newKeySet();
+    /** Graves somebody is looting right now. Only one player at a time, or items could be duplicated. */
+    private final Map<String, Session> sessions = new ConcurrentHashMap<>();
     private static final double VIEW_RANGE = 64.0;
 
     private final AtomicBoolean dirty = new AtomicBoolean();
@@ -143,31 +150,45 @@ public class GraveManager {
         return list;
     }
 
+    /** A player may not get another grave: at the limit, and the oldest one may not be replaced. */
+    public boolean isFull(Player player) {
+        long max = maxGraves(player);
+        return max > 0 && !plugin.getConfigManager().removeOldestWhenFull()
+                && getByOwner(player.getUniqueId()).size() >= max;
+    }
+
+    private long maxGraves(Player player) {
+        return PermissionLimits.of(player, "rexgraves.limit.", plugin.getConfigManager().maxGravesPerPlayer());
+    }
+
+    /** @return the new grave, or null if another plugin cancelled it */
     public Grave createFromDeath(Player player, ItemStack[] snapshot, int experienceToStore) {
         Location safe = LocationUtil.graveLocation(player.getLocation());
-        enforceMaxGraves(player.getUniqueId());
 
         long now = System.currentTimeMillis();
-        long expirationSeconds = plugin.getConfigManager().expirationSeconds();
+        long expirationSeconds = PermissionLimits.of(player, "rexgraves.expire.",
+                plugin.getConfigManager().expirationSeconds());
         long expiresAt = expirationSeconds <= 0 ? 0L : now + (expirationSeconds * 1000L);
 
-        ItemStack[] items = snapshot == null ? new ItemStack[0] : snapshot;
-        String id = UUID.randomUUID().toString().substring(0, 8);
-        while (graves.containsKey(id)) {
-            id = UUID.randomUUID().toString().substring(0, 8);
-        }
         Grave grave = new Grave(
-                id,
+                newId(),
                 player.getUniqueId(),
                 player.getName(),
                 safe,
-                items,
+                snapshot == null ? new ItemStack[0] : snapshot,
                 experienceToStore,
                 now,
                 expiresAt
         );
+        DeathInfo death = DeathInfo.of(player);
+        grave.setDeathInfo(death.cause(), death.killerName(), death.killerId());
 
-        graves.put(id, grave);
+        if (!new GraveCreateEvent(player, grave).callEvent()) {
+            return null;
+        }
+
+        enforceMaxGraves(player);
+        graves.put(grave.getId(), grave);
         SchedulerUtils.runAtLocation(plugin, safe, () -> {
             spawnVisuals(grave, true);
             playCreateEffects(safe);
@@ -181,6 +202,14 @@ public class GraveManager {
 
         save();
         return grave;
+    }
+
+    private String newId() {
+        String id;
+        do {
+            id = UUID.randomUUID().toString().substring(0, 8);
+        } while (graves.containsKey(id));
+        return id;
     }
 
     /**
@@ -198,11 +227,7 @@ public class GraveManager {
         long expirationSeconds = plugin.getConfigManager().expirationSeconds();
         long expiresAt = expirationSeconds <= 0 ? 0L : now + (expirationSeconds * 1000L);
 
-        String id = UUID.randomUUID().toString().substring(0, 8);
-        while (graves.containsKey(id)) {
-            id = UUID.randomUUID().toString().substring(0, 8);
-        }
-
+        String id = newId();
         String name = ownerName == null || ownerName.isBlank() ? "Unknown" : ownerName;
         Grave grave = new Grave(
                 id,
@@ -224,20 +249,21 @@ public class GraveManager {
         return grave;
     }
 
-    private void enforceMaxGraves(UUID ownerId) {
-        int max = plugin.getConfigManager().maxGravesPerPlayer();
-        if (max <= 0) {
+    private void enforceMaxGraves(Player player) {
+        long max = maxGraves(player);
+        if (max <= 0 || !plugin.getConfigManager().removeOldestWhenFull()) {
             return;
         }
-        List<Grave> owned = getByOwner(ownerId);
-        while (owned.size() >= max) {
-            if (!plugin.getConfigManager().removeOldestWhenFull()) {
-                break;
-            }
-            Grave oldest = owned.get(0);
-            removeGrave(oldest, false, false);
-            owned.remove(0);
+        List<Grave> owned = getByOwner(player.getUniqueId());
+        for (int i = 0; i <= owned.size() - max; i++) {
+            Grave oldest = owned.get(i);
+            MessageService.send(player, plugin.getConfigManager().prefixed("replaced"), placeholders(oldest, i + 1));
+            removeGrave(oldest, GraveRemoveEvent.Reason.REPLACED, dropOnExpire());
         }
+    }
+
+    private boolean dropOnExpire() {
+        return "drop".equalsIgnoreCase(plugin.getConfigManager().expireAction());
     }
 
     public void spawnVisuals(Grave grave, boolean fresh) {
@@ -368,22 +394,35 @@ public class GraveManager {
             return;
         }
 
-        // Prevent duplication: only one player can interact at a time
-        if (!lockedGraves.add(grave.getId())) {
-            MessageService.send(player, plugin.getConfigManager().prefixed("denied"), placeholders(grave, 1));
+        Session current = sessions.get(grave.getId());
+        if (current != null) {
+            // The client sends two interact packets per click; the second one is not worth a message.
+            if (!current.viewer().equals(player.getUniqueId())) {
+                MessageService.send(player, plugin.getConfigManager().prefixed("in-use"), placeholders(grave, 1));
+            }
+            return;
+        }
+        if (!new GraveOpenEvent(player, grave).callEvent()) {
+            return;
+        }
+        if (sessions.putIfAbsent(grave.getId(), new Session(player.getUniqueId(), null)) != null) {
             return;
         }
 
+        boolean everything = takeAll || plugin.getConfigManager().autoLoot();
         playLootSound(player.getLocation());
-        giveExperience(player, grave);
-        hologram.update(grave);
+        // Staff who only look into a grave must not walk away with the owner's XP.
+        if (everything || hasOwnAccess(player, grave)) {
+            giveExperience(player, grave);
+        }
 
-        if (takeAll || plugin.getConfigManager().autoLoot()) {
+        if (everything || grave.isEmpty()) {
             try {
                 boolean partial = restoreItemsArranged(player, grave);
                 if (grave.isEmpty()) {
+                    sessions.remove(grave.getId());
                     MessageService.send(player, plugin.getConfigManager().prefixed("looted"), placeholders(grave, 1));
-                    removeGrave(grave, false, false);
+                    removeGrave(grave, GraveRemoveEvent.Reason.LOOTED, false);
                 } else {
                     if (partial) {
                         MessageService.send(player, plugin.getConfigManager().prefixed("looted-partial"), placeholders(grave, 1));
@@ -392,18 +431,35 @@ public class GraveManager {
                     save();
                 }
             } finally {
-                lockedGraves.remove(grave.getId());
+                sessions.remove(grave.getId());
             }
             return;
         }
 
-        // GUI path: lock is released in handleGuiClose
+        // GUI path: the session ends in handleGuiClose
+        hologram.update(grave);
         GraveGui gui = new GraveGui(plugin, grave);
+        sessions.put(grave.getId(), new Session(player.getUniqueId(), gui));
         gui.open(player);
-        if (player.getOpenInventory().getTopInventory() != gui.getInventory()) {
-            // Another plugin cancelled the open; no close event will ever release the lock.
-            lockedGraves.remove(grave.getId());
+        if (player.getOpenInventory().getTopInventory().getHolder() != gui) {
+            // Another plugin cancelled the open; no close event will ever end the session.
+            sessions.remove(grave.getId());
         }
+    }
+
+    /** "Take everything" button: closes the GUI and puts the rest where it was. */
+    public void takeAllFromGui(Player player, GraveGui gui) {
+        SchedulerUtils.runForPlayer(plugin, player, () -> {
+            if (player.getOpenInventory().getTopInventory().getHolder() != gui) {
+                return;
+            }
+            gui.drain();
+            sessions.remove(gui.getGrave().getId());
+            player.closeInventory();
+            if (graves.containsKey(gui.getGrave().getId())) {
+                openGrave(player, gui.getGrave(), true);
+            }
+        });
     }
 
     /**
@@ -416,7 +472,7 @@ public class GraveManager {
         }
         SchedulerUtils.runForPlayer(plugin, player, () -> {
             gui.clearSyncPending();
-            if (!graves.containsKey(gui.getGrave().getId())) {
+            if (gui.isDetached() || !graves.containsKey(gui.getGrave().getId())) {
                 return;
             }
             gui.syncFromInventory();
@@ -425,79 +481,71 @@ public class GraveManager {
     }
 
     public void handleGuiClose(Player player, GraveGui gui) {
+        if (gui.isDetached()) {
+            return;
+        }
+        gui.detach();
         Grave grave = gui.getGrave();
-        try {
-            if (!graves.containsKey(grave.getId())) {
-                return;
-            }
+        sessions.remove(grave.getId());
+        if (!graves.containsKey(grave.getId())) {
+            return;
+        }
 
-            gui.syncFromInventory();
+        gui.syncFromInventory();
 
-            if (!plugin.isEnabled()) {
-                // Shutdown: schedulers reject tasks now; shutdown() does the final sync save and
-                // leftover entities of removed graves are cleaned up on the next entities load.
-                if (grave.isEmpty()) {
-                    graves.remove(grave.getId());
-                }
-                return;
-            }
-
+        if (!plugin.isEnabled()) {
+            // Shutdown: schedulers reject tasks now; shutdown() does the final sync save and
+            // leftover entities of removed graves are cleaned up on the next entities load.
             if (grave.isEmpty()) {
-                MessageService.send(player, plugin.getConfigManager().prefixed("looted"), placeholders(grave, 1));
-                removeGrave(grave, false, false);
-            } else {
-                hologram.update(grave);
-                save();
+                graves.remove(grave.getId());
             }
-        } finally {
-            lockedGraves.remove(grave.getId());
+            return;
+        }
+
+        if (grave.isEmpty()) {
+            MessageService.send(player, plugin.getConfigManager().prefixed("looted"), placeholders(grave, 1));
+            removeGrave(grave, GraveRemoveEvent.Reason.LOOTED, false);
+        } else {
+            hologram.update(grave);
+            save();
         }
     }
 
     /**
-     * Put items back into the same inventory slots when free; otherwise overflow into free space.
+     * Put items back into the slots they came from. Items whose slot is taken go to armor slots or
+     * free space afterwards, so they never push another item out of its own slot.
+     * @return true if something did not fit
      */
     private boolean restoreItemsArranged(Player player, Grave grave) {
         ItemStack[] items = grave.getItems();
         ItemStack[] remaining = new ItemStack[items.length];
-        boolean overflow = false;
         PlayerInventory inv = player.getInventory();
 
         for (int i = 0; i < items.length; i++) {
             ItemStack item = items[i];
-            if (item == null || item.getType().isAir()) {
-                remaining[i] = null;
+            if (isEmpty(item)) {
                 continue;
             }
-
-            ItemStack clone = item.clone();
-            ItemStack current = null;
-            try {
-                current = inv.getItem(i);
-            } catch (Exception ignored) {
-            }
-
-            if (isEmpty(current)) {
-                try {
-                    inv.setItem(i, clone);
-                    remaining[i] = null;
-                    continue;
-                } catch (Exception ignored) {
-                }
-            }
-
-            if (plugin.getConfigManager().autoEquipArmor() && tryEquipArmor(inv, clone)) {
-                remaining[i] = null;
-                continue;
-            }
-
-            HashMap<Integer, ItemStack> left = inv.addItem(clone);
-            if (left.isEmpty()) {
-                remaining[i] = null;
+            if (i < inv.getSize() && isEmpty(inv.getItem(i))) {
+                inv.setItem(i, item.clone());
             } else {
-                overflow = true;
-                remaining[i] = left.values().iterator().next();
+                remaining[i] = item.clone();
             }
+        }
+
+        boolean overflow = false;
+        for (int i = 0; i < remaining.length; i++) {
+            ItemStack item = remaining[i];
+            if (item == null) {
+                continue;
+            }
+            if (plugin.getConfigManager().autoEquipArmor() && item.getAmount() == 1 && tryEquipArmor(inv, item)) {
+                remaining[i] = null;
+                continue;
+            }
+            HashMap<Integer, ItemStack> left = inv.addItem(item);
+            remaining[i] = left.isEmpty() ? null : left.values().iterator().next();
+            overflow |= !left.isEmpty();
         }
 
         grave.setItems(remaining);
@@ -562,16 +610,16 @@ public class GraveManager {
     }
 
     public boolean canAccess(Player player, Grave grave) {
-        if (!plugin.getConfigManager().ownerOnly()) {
-            return true;
-        }
-        if (player.getUniqueId().equals(grave.getOwnerId())) {
-            return true;
-        }
-        if (player.hasPermission("rexgraves.bypass") || player.hasPermission("rexgraves.admin")) {
-            return true;
-        }
-        return isPublic(grave, System.currentTimeMillis());
+        return player.hasPermission("rexgraves.bypass") || player.hasPermission("rexgraves.admin")
+                || hasOwnAccess(player, grave);
+    }
+
+    /** May loot the grave under the normal rules, without a staff permission. */
+    private boolean hasOwnAccess(Player player, Grave grave) {
+        return !plugin.getConfigManager().ownerOnly()
+                || player.getUniqueId().equals(grave.getOwnerId())
+                || (plugin.getConfigManager().killerAccess() && player.getUniqueId().equals(grave.getKillerId()))
+                || isPublic(grave, System.currentTimeMillis());
     }
 
     public boolean isPublic(Grave grave, long now) {
@@ -592,51 +640,97 @@ public class GraveManager {
         return TimeFormat.formatDuration(remaining, config.message("time-format"));
     }
 
-    public void removeGrave(Grave grave, boolean notifyOwner, boolean dropItems) {
-        Location location = grave.getLocation();
+    /**
+     * Removes a grave for good. If somebody has it open, the window is closed first and everything
+     * already taken counts as taken, so nothing can end up both dropped and in an inventory.
+     */
+    public void removeGrave(Grave grave, GraveRemoveEvent.Reason reason, boolean dropItems) {
+        Session session = sessions.remove(grave.getId());
+        if (session != null && session.gui() != null) {
+            GraveGui gui = session.gui();
+            gui.drain();
+            Player viewer = Bukkit.getPlayer(session.viewer());
+            if (viewer != null) {
+                SchedulerUtils.runForPlayer(plugin, viewer, () -> {
+                    if (viewer.getOpenInventory().getTopInventory().getHolder() == gui) {
+                        viewer.closeInventory();
+                    }
+                });
+            }
+        }
+        if (graves.remove(grave.getId()) == null) {
+            return;
+        }
 
-        // Capture items before removing from map
-        ItemStack[] itemsToDrop = dropItems ? grave.getItems() : null;
+        Location location = grave.getLocation();
+        ItemStack[] itemsToDrop = dropItems ? grave.getItems() : new ItemStack[0];
+        int experienceToDrop = dropItems ? grave.getExperience() : 0;
 
         SchedulerUtils.runAtLocation(plugin, location == null ? plugin.getServer().getWorlds().get(0).getSpawnLocation() : location,
                 () -> {
                     // Drop items on the correct region thread (Folia-safe)
-                    if (itemsToDrop != null && location != null && location.getWorld() != null) {
+                    if (location != null && location.getWorld() != null) {
                         for (ItemStack item : itemsToDrop) {
-                            if (item != null && !item.getType().isAir()) {
+                            if (!isEmpty(item)) {
                                 location.getWorld().dropItemNaturally(location, item);
                             }
+                        }
+                        if (experienceToDrop > 0) {
+                            location.getWorld().spawn(location, ExperienceOrb.class,
+                                    orb -> orb.setExperience(experienceToDrop));
                         }
                     }
                     removeVisuals(grave, true);
                 });
 
-        graves.remove(grave.getId());
         if (grave.getMarkerUuid() != null) {
             markerIndex.remove(grave.getMarkerUuid());
         }
         if (grave.getClickBoxUuid() != null) {
             markerIndex.remove(grave.getClickBoxUuid());
         }
-        lockedGraves.remove(grave.getId());
         save();
+        new GraveRemoveEvent(grave, reason).callEvent();
+    }
 
-        if (notifyOwner) {
-            Player owner = Bukkit.getPlayer(grave.getOwnerId());
-            if (owner != null) {
-                MessageService.send(owner, plugin.getConfigManager().prefixed("removed"), placeholders(grave, 1));
-            }
+    /** Tells the owner that somebody else removed the grave. */
+    public void notifyRemoved(Grave grave) {
+        Player owner = Bukkit.getPlayer(grave.getOwnerId());
+        if (owner != null) {
+            MessageService.send(owner, plugin.getConfigManager().prefixed("removed"), placeholders(grave, 1));
         }
+    }
+
+    /**
+     * Gives a grave's content to its owner, wherever they are. What does not fit stays in the grave.
+     * Must run on the owner's thread.
+     * @return true if everything fit and the grave is gone
+     */
+    public boolean returnToOwner(Player owner, Grave grave) {
+        Session session = sessions.get(grave.getId());
+        if (session != null || !graves.containsKey(grave.getId())) {
+            return false;
+        }
+        giveExperience(owner, grave);
+        restoreItemsArranged(owner, grave);
+        if (grave.isEmpty()) {
+            removeGrave(grave, GraveRemoveEvent.Reason.ADMIN, false);
+            return true;
+        }
+        save();
+        return false;
     }
 
     public void tick() {
         long now = System.currentTimeMillis();
         List<Grave> expired = new ArrayList<>();
         for (Grave grave : graves.values()) {
-            if (grave.isExpired(now)) {
+            Location location = grave.getLocation();
+            // Wait while somebody loots it, and while its world is not loaded (the items could not drop).
+            if (grave.isExpired(now) && !sessions.containsKey(grave.getId()) && location != null) {
                 expired.add(grave);
             } else {
-                Location location = grave.getLocation();
+                warnBeforeExpiry(grave, now);
                 // Unloaded graves have no entities to update; skip them entirely.
                 if (location == null || location.getWorld() == null
                         || !location.getWorld().isChunkLoaded(location.getBlockX() >> 4, location.getBlockZ() >> 4)) {
@@ -655,13 +749,30 @@ public class GraveManager {
             }
         }
 
-        boolean drop = "drop".equalsIgnoreCase(plugin.getConfigManager().expireAction());
         for (Grave grave : expired) {
             Player owner = Bukkit.getPlayer(grave.getOwnerId());
             if (owner != null) {
                 MessageService.send(owner, plugin.getConfigManager().prefixed("expired"), placeholders(grave, 1));
             }
-            removeGrave(grave, false, drop);
+            removeGrave(grave, GraveRemoveEvent.Reason.EXPIRED, dropOnExpire());
+        }
+    }
+
+    /** The tick runs once a second; a few seconds of slack cover lag spikes. */
+    private void warnBeforeExpiry(Grave grave, long now) {
+        if (grave.neverExpires()) {
+            return;
+        }
+        long left = grave.getExpiresAt() - now;
+        for (long seconds : plugin.getConfigManager().expiryWarnings()) {
+            long mark = seconds * 1000L;
+            if (left <= mark && left > mark - 5000L && grave.markWarned(seconds)) {
+                Player owner = Bukkit.getPlayer(grave.getOwnerId());
+                if (owner != null) {
+                    int index = getByOwner(grave.getOwnerId()).indexOf(grave) + 1;
+                    MessageService.send(owner, plugin.getConfigManager().prefixed("expiring-soon"), placeholders(grave, index));
+                }
+            }
         }
     }
 
@@ -726,6 +837,15 @@ public class GraveManager {
                 }));
     }
 
+    /** Whole blocks, or "?" when the grave is in another world. */
+    public String distance(Player player, Grave grave) {
+        Location location = grave.getLocation();
+        if (location == null || !player.getWorld().equals(location.getWorld())) {
+            return "?";
+        }
+        return String.valueOf(Math.round(player.getLocation().distance(location)));
+    }
+
     public Map<String, String> placeholders(Grave grave, int index) {
         Map<String, String> map = new HashMap<>();
         long now = System.currentTimeMillis();
@@ -741,6 +861,9 @@ public class GraveManager {
         map.put("z", String.valueOf((int) Math.floor(grave.getZ())));
         map.put("items", String.valueOf(grave.countItems()));
         map.put("xp", String.valueOf(grave.getExperience()));
+        String unknown = plugin.getConfigManager().message("unknown");
+        map.put("cause", grave.getDeathCause().isEmpty() ? unknown : grave.getDeathCause());
+        map.put("killer", grave.getKillerName().isEmpty() ? unknown : grave.getKillerName());
 
         String timeLeft = TimeFormat.formatRemaining(
                 grave.remainingMillis(now),
@@ -799,13 +922,9 @@ public class GraveManager {
     }
 
     private void playSound(Location location, String soundName) {
-        if (location == null || location.getWorld() == null || soundName == null || soundName.isBlank()) {
-            return;
-        }
-        try {
-            Sound sound = Sound.valueOf(soundName.toUpperCase());
-            location.getWorld().playSound(location, sound, 1.0f, 1.0f);
-        } catch (IllegalArgumentException ignored) {
+        String key = Sounds.key(soundName);
+        if (location != null && location.getWorld() != null && !key.isEmpty()) {
+            location.getWorld().playSound(location, key, 1.0f, 1.0f);
         }
     }
 
@@ -818,5 +937,8 @@ public class GraveManager {
         }
         storage.saveAllSync(graves.values());
         storage.close();
+    }
+
+    private record Session(UUID viewer, GraveGui gui) {
     }
 }

@@ -2,6 +2,37 @@
 
 All notable changes to RexGraves are documented in this file.
 
+## [1.1.0] - 2026-12-22
+
+### Added
+- `/graves` opens a menu with your graves. Left click follows one, right click teleports to it (`rexgraves.teleport`)
+- `/graves track [index|off]`: an arrow and the distance in the action bar. Starts on its own after respawning (`tracking.after-respawn`)
+- A message after respawning with the place of the grave
+- "Take everything" button and grave info in the loot window (`gui.buttons`)
+- Warnings before a grave expires (`settings.expiry-warnings`)
+- Limits and expiration per rank: `rexgraves.limit.<number>` and `rexgraves.expire.<seconds>`
+- `{cause}` and `{killer}` placeholders, also for PlaceholderAPI
+- `settings.killer-access` (off by default): the player who killed the owner can loot the grave right away
+- Teleport warmup and cooldown. Teleports now land on a safe spot next to the grave
+- `/graves admin open <id>` and `/graves admin return <id>`
+- `storage.mysql.table-prefix` for servers that share a database
+- Events for other plugins: `GraveCreateEvent`, `GraveOpenEvent`, `GraveRemoveEvent`
+- Sounds can also be written as `block.chest.open` or `mypack:grave.open`
+
+### Fixed
+- **Item duplication**: a grave that expired or was removed while its window was open dropped its items and still let the player take them
+- **Item duplication**: with SQLite or MySQL, an old `graves.yml` was imported again after every restart with an empty database
+- **Item loss**: graves that failed to load (broken item, damaged file, database error) were deleted by the next save. They are now left alone, and a damaged `graves.yml` is backed up
+- **Item loss**: servers sharing one MySQL database deleted each other's graves
+- **Item loss**: the oldest grave was destroyed at the limit even with `expire-action: drop`
+- Stored XP now drops too when a grave expires, breaks or explodes
+- `max-graves-per-player` did nothing with `remove-oldest-when-full: false`. Now no new grave is made and the items drop
+- Taking everything with a few slots already in use no longer shuffles all other items
+- Players could store items in a grave
+- Staff opening somebody's grave took its XP
+- "That grave belongs to..." could show up on your own grave, because one click counts twice
+- Graves in worlds that are not loaded no longer expire without dropping their items
+
 ## [1.0.2] - 2026-09-24
 
 ### Added

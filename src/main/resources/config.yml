@@ -2,7 +2,7 @@
 # Messages use MiniMessage. Legacy & codes and &#RRGGBB / #RRGGBB also work.
 
 # Internal. Do not change unless you know what you are doing.
-config-version: 3
+config-version: 4
 
 settings:
   # Create a grave when a player dies
@@ -13,12 +13,17 @@ settings:
   # This is real XP points / levels, not vanilla death-drop XP (which is capped at 100).
   experience-percent: 100
   # How long graves last, in seconds. 0 = never expire
+  # Per rank: give the permission rexgraves.expire.<seconds>. The longest one wins.
   expiration-seconds: 3600
+  # Warn the owner this many seconds before a grave expires. [] = never
+  expiry-warnings: [300, 60]
   # When a grave expires: drop | destroy
   expire-action: drop
   # Max active graves per player. 0 = unlimited
+  # Per rank: give the permission rexgraves.limit.<number>. The highest one wins.
   max-graves-per-player: 0
-  # When at max, remove the oldest grave first
+  # At the limit: true = the oldest grave goes away (it drops or is destroyed, see expire-action)
+  # false = no new grave, the items drop like in vanilla
   remove-oldest-when-full: true
   # If true, normal right-click takes everything (same as shift+right-click)
   auto-loot: false
@@ -28,6 +33,8 @@ settings:
   protect-from-explosions: true
   # Only the owner (or bypass) can open a grave
   owner-only: true
+  # The player who killed the owner can loot the grave right away
+  killer-access: false
   # After this delay anyone can open and loot the grave (owner-only no longer applies).
   # Pair with a longer expiration-seconds (e.g. 172800) or 0 so graves live long enough.
   public-access:
@@ -39,10 +46,22 @@ settings:
   small-marker: true
   # Particle effect at graves
   particles: true
-  # Sound when a grave is created
+  # Sound when a grave is created. Names like BLOCK_CHEST_OPEN, block.chest.open or mypack:grave.open
   create-sound: BLOCK_ENCHANTMENT_TABLE_USE
   # Sound when a grave is looted
   loot-sound: BLOCK_CHEST_OPEN
+
+# An arrow and the distance to the grave in the action bar
+tracking:
+  # Start on its own after respawning. Players can stop it with /graves track off
+  after-respawn: true
+
+# /graves tp and right click in the menu (needs rexgraves.teleport)
+teleport:
+  # Seconds to stand still first. 0 = right away
+  warmup-seconds: 0
+  # Seconds between two teleports
+  cooldown-seconds: 0
 
 # Grave persistence
 # type: yaml | sqlite | mysql
@@ -60,6 +79,8 @@ storage:
     password: ""
     pool-size: 5
     use-ssl: false
+    # Servers that share a database each need their own prefix
+    table-prefix: rexgraves_
 
 # Worlds where graves are never created
 disabled-worlds:
@@ -81,7 +102,7 @@ hologram:
   # Unused for single multi-line holograms (kept for compatibility)
   line-spacing: 0.28
   # One hologram, multiple lines. Placeholders: {player} {owner} {items} {xp} {world} {x} {y} {z} {id}
-  # {time_left} {time_since} {since_died} {died_ago} {public_in}
+  # {time_left} {time_since} {since_died} {died_ago} {public_in} {cause} {killer}
   # PlaceholderAPI placeholders also work when PAPI is installed
   lines:
     - "<gradient:#8B7355:#C4A574><bold>{player}'s Grave</bold></gradient>"
@@ -93,6 +114,53 @@ gui:
   title: "<gradient:#8B7355:#C4A574>{player}'s Grave</gradient>"
   # Inventory size: 9, 18, 27, 36, 45, or 54
   size: 54
+  # Bottom row with grave info and a "take everything" button (always uses 54 slots)
+  buttons: true
+  filler:
+    material: GRAY_STAINED_GLASS_PANE
+    name: " "
+    lore: []
+  info:
+    material: SKELETON_SKULL
+    name: "<gradient:#8B7355:#C4A574><bold>{owner}'s Grave</bold></gradient>"
+    lore:
+      - "<gray>Died <white>{time_since}</white> ago"
+      - "<gray>Cause: <white>{cause}"
+      - "<gray>Killer: <white>{killer}"
+      - "<gray>Expires in: <white>{time_left}"
+  take-all:
+    material: LIME_DYE
+    name: "<green><bold>Take everything"
+    lore:
+      - "<gray>Puts every item back where it was."
+
+# The menu that /graves opens
+menu:
+  title: "<gradient:#8B7355:#C4A574>Your Graves ({count})</gradient>"
+  grave:
+    material: CHEST
+    name: "<white>Grave #{index}"
+    lore:
+      - "<gray>{world} <dark_gray>@ <white>{x}, {y}, {z}"
+      - "<gray>Distance: <white>{distance}m"
+      - "<gray>Items: <white>{items}</white> · XP: <white>{xp}"
+      - "<gray>Cause: <white>{cause}"
+      - "<gray>Expires in: <white>{time_left}"
+      - ""
+      - "<yellow>Click to follow an arrow there"
+  # Shown instead to players with rexgraves.teleport
+  grave-teleport:
+    material: CHEST
+    name: "<white>Grave #{index}"
+    lore:
+      - "<gray>{world} <dark_gray>@ <white>{x}, {y}, {z}"
+      - "<gray>Distance: <white>{distance}m"
+      - "<gray>Items: <white>{items}</white> · XP: <white>{xp}"
+      - "<gray>Cause: <white>{cause}"
+      - "<gray>Expires in: <white>{time_left}"
+      - ""
+      - "<yellow>Left click to follow an arrow there"
+      - "<yellow>Right click to teleport"
 
 messages:
   prefix: "<gradient:#8B7355:#C4A574><bold>RexGraves</bold></gradient> <dark_gray>»</dark_gray> "
@@ -100,6 +168,25 @@ messages:
   reload: "<prefix><green>Configuration reloaded.</green>"
   created: "<prefix><gray>A grave was created at <white>{x}</white>, <white>{y}</white>, <white>{z}</white> in <white>{world}</white>.</gray>"
   created-xp: "<prefix><gray>Your grave holds <white>{xp}</white> XP.</gray>"
+  # Sent after respawning
+  respawn: "<prefix><gray>Your items wait at <white>{x}</white>, <white>{y}</white>, <white>{z}</white> in <white>{world}</white>. Time left: <white>{time_left}</white>.</gray> <click:run_command:'/rexgraves track {index}'><hover:show_text:'<gray>Follow an arrow to your grave'><yellow>[Track]</yellow></hover></click>"
+  expiring-soon: "<prefix><yellow>Your grave at <white>{x}</white>, <white>{y}</white>, <white>{z}</white> expires in <white>{time_left}</white>.</yellow> <click:run_command:'/rexgraves track {index}'><hover:show_text:'<gray>Follow an arrow to your grave'><gold>[Track]</gold></hover></click>"
+  replaced: "<prefix><yellow>You have too many graves. The oldest one, at <white>{x}</white>, <white>{y}</white>, <white>{z}</white>, is gone.</yellow>"
+  max-graves: "<prefix><red>You have too many graves, so your items dropped on the ground.</red>"
+  in-use: "<prefix><red>Somebody is already looting that grave.</red>"
+  track: "<gold><bold>{arrow}</bold></gold> <white>{distance}m</white> <dark_gray>·</dark_gray> <gray>{x}, {y}, {z}</gray> <dark_gray>·</dark_gray> <gray>{time_left}</gray>"
+  track-other-world: "<gray>Your grave is in <white>{world}</white> at <white>{x}, {y}, {z}</white>"
+  track-arrived: "<green>You found your grave</green>"
+  track-started: "<prefix><gray>Follow the arrow above your hotbar to grave #{index}. Stop with <white>/graves track off</white>.</gray>"
+  track-stopped: "<prefix><gray>No longer tracking a grave.</gray>"
+  teleport-warmup: "<prefix><gray>Stand still for <white>{seconds}</white>s...</gray>"
+  teleport-moved: "<prefix><red>Teleport cancelled, you moved.</red>"
+  teleport-cooldown: "<prefix><red>You can teleport again in <white>{seconds}</white>s.</red>"
+  teleport-unsafe: "<prefix><red>There is no safe spot next to that grave.</red>"
+  returned: "<prefix><green>Your grave was returned to you.</green>"
+  admin-returned: "<prefix><green>Gave grave <white>{id}</white> back to <white>{owner}</white>.</green>"
+  admin-returned-partial: "<prefix><yellow>Not everything could be given back. The rest is still in grave <white>{id}</white>.</yellow>"
+  return-offline: "<prefix><red><white>{owner}</white> has to be online and alive.</red>"
   looted: "<prefix><green>You recovered your grave.</green>"
   looted-partial: "<prefix><yellow>Some items didn't fit. Your grave still has the rest.</yellow>"
   looted-xp: "<prefix><gray>Restored <white>{xp}</white> XP.</gray>"
@@ -136,6 +223,8 @@ messages:
   help-line: "<dark_gray>•</dark_gray> <white>/rexgraves {command}</white> <dark_gray>-</dark_gray> <gray>{description}</gray>"
   break-confirm-drop: "<prefix><yellow>Hit again to <white>drop items</white> from <white>{owner}</white>'s grave.</yellow>"
   break-confirm-destroy: "<prefix><red>Hit again to <white>destroy</white> <white>{owner}</white>'s grave. <bold>Items will be lost!</bold></red>"
+  # Shown by {cause} and {killer} when there is none
+  unknown: "-"
   time-never: "Never expires"
   time-expired: "Expired"
   # Shown by {public_in} once a grave is open to everyone (public-access)

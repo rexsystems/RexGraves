@@ -71,6 +71,8 @@ public class RexGravesPlaceholders extends PlaceholderExpansion {
                     .map(g -> plugin.getGraveManager().publicIn(g, System.currentTimeMillis()))
                     .orElse("");
             case "nearest_distance", "distance" -> distance(player, graves);
+            case "nearest_cause", "cause" -> nearest(player, graves).map(Grave::getDeathCause).orElse("");
+            case "nearest_killer", "killer" -> nearest(player, graves).map(Grave::getKillerName).orElse("");
             default -> null;
         };
     }

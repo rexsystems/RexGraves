@@ -1,6 +1,7 @@
 package me.rexsystems.rexGraves.listener;
 
 import me.rexsystems.rexGraves.RexGraves;
+import me.rexsystems.rexGraves.grave.Grave;
 import me.rexsystems.rexGraves.util.ExperienceUtils;
 import me.rexsystems.rexGraves.util.MessageService;
 import org.bukkit.GameRule;
@@ -10,15 +11,22 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.PlayerDeathEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.player.PlayerRespawnEvent;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class DeathListener implements Listener {
 
     private final RexGraves plugin;
+    /** Player -> newest grave, until they respawn */
+    private final Map<UUID, String> pendingRespawn = new ConcurrentHashMap<>();
 
     public DeathListener(RexGraves plugin) {
         this.plugin = plugin;
@@ -90,6 +98,17 @@ public class DeathListener implements Listener {
             return;
         }
 
+        if (plugin.getGraveManager().isFull(player)) {
+            MessageService.send(player, plugin.getConfigManager().prefixed("max-graves"));
+            return;
+        }
+
+        Grave grave = plugin.getGraveManager().createFromDeath(player, snapshot, xpToStore);
+        if (grave == null) {
+            return;
+        }
+        pendingRespawn.put(player.getUniqueId(), grave.getId());
+
         // Keep exact slots: stop vanilla drops, then clear the inventory ourselves.
         event.setKeepInventory(true);
         event.getDrops().clear();
@@ -102,8 +121,33 @@ public class DeathListener implements Listener {
                 inventory.setItem(i, null);
             }
         }
+    }
 
-        plugin.getGraveManager().createFromDeath(player, snapshot, xpToStore);
+    /** After respawning, tell the player where the grave is and point the way. */
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onRespawn(PlayerRespawnEvent event) {
+        Player player = event.getPlayer();
+        String graveId = pendingRespawn.remove(player.getUniqueId());
+        if (graveId == null) {
+            return;
+        }
+        player.getScheduler().runDelayed(plugin, task -> {
+            Grave grave = plugin.getGraveManager().get(graveId).orElse(null);
+            if (grave == null) {
+                return;
+            }
+            int index = plugin.getGraveManager().getByOwner(player.getUniqueId()).indexOf(grave) + 1;
+            MessageService.send(player, plugin.getConfigManager().prefixed("respawn"),
+                    plugin.getGraveManager().placeholders(grave, index));
+            if (plugin.getConfigManager().trackAfterRespawn() && player.hasPermission("rexgraves.locate")) {
+                plugin.getTracker().start(player, grave, index);
+            }
+        }, null, 10L);
+    }
+
+    @EventHandler
+    public void onQuit(PlayerQuitEvent event) {
+        plugin.getTracker().stop(event.getPlayer().getUniqueId());
     }
 
     private static boolean removeMatch(List<ItemStack> candidates, ItemStack item) {

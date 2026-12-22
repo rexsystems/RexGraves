@@ -5,6 +5,8 @@ import me.rexsystems.rexGraves.config.ConfigManager;
 import me.rexsystems.rexGraves.grave.GraveManager;
 import me.rexsystems.rexGraves.listener.DeathListener;
 import me.rexsystems.rexGraves.listener.GraveListener;
+import me.rexsystems.rexGraves.track.GraveTeleports;
+import me.rexsystems.rexGraves.track.GraveTracker;
 import me.rexsystems.rexGraves.util.SchedulerUtils;
 import org.bstats.bukkit.Metrics;
 import org.bukkit.command.PluginCommand;
@@ -17,6 +19,8 @@ public final class RexGraves extends JavaPlugin {
 
     private ConfigManager configManager;
     private GraveManager graveManager;
+    private GraveTracker tracker;
+    private GraveTeleports teleports;
 
     @Override
     public void onEnable() {
@@ -28,6 +32,8 @@ public final class RexGraves extends JavaPlugin {
 
             this.graveManager = new GraveManager(this);
             this.graveManager.load();
+            this.tracker = new GraveTracker(this);
+            this.teleports = new GraveTeleports(this);
 
             getServer().getPluginManager().registerEvents(new DeathListener(this), this);
             getServer().getPluginManager().registerEvents(new GraveListener(this), this);
@@ -41,6 +47,8 @@ public final class RexGraves extends JavaPlugin {
 
             // Tick graves every second (hologram timers)
             SchedulerUtils.runAtFixedRate(this, () -> graveManager.tick(), 20L, 20L);
+
+            SchedulerUtils.runAtFixedRate(this, () -> tracker.tick(), 10L, 10L);
 
             long autosaveSeconds = configManager.autosaveSeconds();
             if (autosaveSeconds > 0L) {
@@ -89,5 +97,13 @@ public final class RexGraves extends JavaPlugin {
 
     public GraveManager getGraveManager() {
         return graveManager;
+    }
+
+    public GraveTracker getTracker() {
+        return tracker;
+    }
+
+    public GraveTeleports getTeleports() {
+        return teleports;
     }
 }

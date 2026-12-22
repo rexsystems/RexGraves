@@ -4,7 +4,7 @@ import me.rexsystems.rexGraves.RexGraves;
 import me.rexsystems.rexGraves.grave.Grave;
 import me.rexsystems.rexGraves.util.SchedulerUtils;
 import org.bukkit.configuration.ConfigurationSection;
-import org.bukkit.configuration.file.FileConfiguration;
+import org.bukkit.configuration.InvalidConfigurationException;
 import org.bukkit.configuration.file.YamlConfiguration;
 
 import java.io.File;
@@ -17,7 +17,9 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 
@@ -28,6 +30,8 @@ public final class YamlGraveRepository implements GraveRepository {
     private final Object saveLock = new Object();
     private final AtomicLong generations = new AtomicLong();
     private long writtenGeneration;
+    /** Graves that could not be read (e.g. an item from a newer version). Written back untouched. */
+    private final Map<String, ConfigurationSection> unreadable = new HashMap<>();
 
     public YamlGraveRepository(RexGraves plugin) {
         this.plugin = plugin;
@@ -43,29 +47,24 @@ public final class YamlGraveRepository implements GraveRepository {
         return loadAllLogged();
     }
 
-    public static List<Grave> readFrom(FileConfiguration data) {
-        List<Grave> graves = new ArrayList<>();
-        ConfigurationSection root = data.getConfigurationSection("graves");
-        if (root == null) {
-            return graves;
-        }
-        for (String key : root.getKeys(false)) {
-            ConfigurationSection section = root.getConfigurationSection(key);
-            if (section == null) {
-                continue;
-            }
-            try {
-                graves.add(Grave.load(section));
-            } catch (Exception ignored) {
-            }
-        }
-        return graves;
-    }
-
     private List<Grave> loadAllLogged() {
         ensureFile();
-        FileConfiguration data = YamlConfiguration.loadConfiguration(file);
+        YamlConfiguration data = new YamlConfiguration();
         List<Grave> graves = new ArrayList<>();
+        try {
+            data.load(file);
+        } catch (IOException | InvalidConfigurationException e) {
+            // The next save would overwrite the broken file, so keep a copy that can still be repaired.
+            Path copy = file.toPath().resolveSibling("graves.yml.broken-" + System.currentTimeMillis());
+            try {
+                Files.copy(file.toPath(), copy, StandardCopyOption.REPLACE_EXISTING);
+                plugin.getLogger().log(Level.SEVERE, "graves.yml could not be read. A copy was kept as "
+                        + copy.getFileName() + ", starting without the old graves.", e);
+            } catch (IOException copyFailed) {
+                throw new IllegalStateException("graves.yml could not be read or backed up", e);
+            }
+            return graves;
+        }
         ConfigurationSection root = data.getConfigurationSection("graves");
         if (root == null) {
             return graves;
@@ -78,7 +77,8 @@ public final class YamlGraveRepository implements GraveRepository {
             try {
                 graves.add(Grave.load(section));
             } catch (Exception e) {
-                plugin.getLogger().log(Level.WARNING, "Failed to load grave " + key, e);
+                unreadable.put(key, section);
+                plugin.getLogger().log(Level.WARNING, "Failed to load grave " + key + ". It stays in graves.yml.", e);
             }
         }
         return graves;
@@ -141,6 +141,7 @@ public final class YamlGraveRepository implements GraveRepository {
     private YamlConfiguration buildSnapshot(Collection<Grave> graves) {
         YamlConfiguration snapshot = new YamlConfiguration();
         ConfigurationSection root = snapshot.createSection("graves");
+        unreadable.forEach((key, section) -> root.createSection(key, section.getValues(false)));
         for (Grave grave : new ArrayList<>(graves)) {
             try {
                 ConfigurationSection section = root.createSection(grave.getId());

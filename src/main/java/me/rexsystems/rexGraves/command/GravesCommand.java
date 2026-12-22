@@ -1,8 +1,10 @@
 package me.rexsystems.rexGraves.command;
 
 import me.rexsystems.rexGraves.RexGraves;
+import me.rexsystems.rexGraves.api.GraveRemoveEvent;
 import me.rexsystems.rexGraves.convert.AxGravesConverter;
 import me.rexsystems.rexGraves.grave.Grave;
+import me.rexsystems.rexGraves.gui.GravesMenu;
 import me.rexsystems.rexGraves.util.MessageService;
 import me.rexsystems.rexGraves.util.SchedulerUtils;
 import org.bukkit.Bukkit;
@@ -23,6 +25,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import java.io.File;
@@ -38,7 +41,7 @@ public class GravesCommand implements CommandExecutor, TabCompleter {
     @Override
     public boolean onCommand(@NotNull CommandSender sender, @NotNull Command command, @NotNull String label, @NotNull String[] args) {
         if (args.length == 0) {
-            return help(sender);
+            return sender instanceof Player && sender.hasPermission("rexgraves.list") ? menu(sender) : help(sender);
         }
 
         String sub = args[0].toLowerCase(Locale.ROOT);
@@ -46,7 +49,9 @@ public class GravesCommand implements CommandExecutor, TabCompleter {
             case "help" -> help(sender);
             case "reload" -> reload(sender);
             case "list" -> list(sender, args);
+            case "menu" -> menu(sender);
             case "locate" -> locate(sender);
+            case "track" -> track(sender, args);
             case "tp", "teleport" -> teleport(sender, args);
             case "compass" -> compass(sender, args);
             case "admin" -> admin(sender, args);
@@ -61,7 +66,9 @@ public class GravesCommand implements CommandExecutor, TabCompleter {
         }
         MessageService.send(sender, plugin.getConfigManager().prefixed("help-header"));
         sendHelpLine(sender, "help", "Show this help");
+        sendHelpLine(sender, "menu", "Open the menu with your graves");
         sendHelpLine(sender, "list", "List your graves");
+        sendHelpLine(sender, "track [index|off]", "Follow an arrow to a grave");
         sendHelpLine(sender, "locate", "Locate your nearest grave");
         sendHelpLine(sender, "tp [index]", "Teleport to a grave");
         sendHelpLine(sender, "compass [index]", "Point compass to a grave");
@@ -70,6 +77,8 @@ public class GravesCommand implements CommandExecutor, TabCompleter {
         }
         if (sender.hasPermission("rexgraves.admin")) {
             sendHelpLine(sender, "admin list [player] [page]", "List all graves or a player's");
+            sendHelpLine(sender, "admin open <id>", "Look into any grave");
+            sendHelpLine(sender, "admin return <id>", "Give a grave back to its owner");
             sendHelpLine(sender, "admin remove <id>", "Remove a grave");
             sendHelpLine(sender, "admin tp <id>", "Teleport to any grave");
             sendHelpLine(sender, "admin convert axgraves [path]", "Import AxGraves data.json");
@@ -92,6 +101,67 @@ public class GravesCommand implements CommandExecutor, TabCompleter {
         plugin.reloadPlugin();
         MessageService.send(sender, plugin.getConfigManager().prefixed("reload"));
         return true;
+    }
+
+    private boolean menu(CommandSender sender) {
+        if (!(sender instanceof Player player)) {
+            sender.sendMessage("Players only.");
+            return true;
+        }
+        if (!player.hasPermission("rexgraves.list")) {
+            deny(sender);
+            return true;
+        }
+        if (plugin.getGraveManager().getByOwner(player.getUniqueId()).isEmpty()) {
+            MessageService.send(player, plugin.getConfigManager().prefixed("none"));
+            return true;
+        }
+        new GravesMenu(plugin, player).open(player);
+        return true;
+    }
+
+    private boolean track(CommandSender sender, String[] args) {
+        if (!(sender instanceof Player player)) {
+            sender.sendMessage("Players only.");
+            return true;
+        }
+        if (!player.hasPermission("rexgraves.locate")) {
+            deny(sender);
+            return true;
+        }
+        if (args.length >= 2 && (args[1].equalsIgnoreCase("off") || args[1].equalsIgnoreCase("stop"))) {
+            plugin.getTracker().stop(player.getUniqueId());
+            MessageService.send(player, plugin.getConfigManager().prefixed("track-stopped"));
+            return true;
+        }
+        int index = ownGraveIndex(player, args);
+        if (index > 0) {
+            plugin.getTracker().start(player, plugin.getGraveManager().getByOwner(player.getUniqueId()).get(index - 1), index);
+        }
+        return true;
+    }
+
+    /**
+     * Grave number from args[1], or the nearest grave without one.
+     * @return 0 if there is no such grave; the player has been told
+     */
+    private int ownGraveIndex(Player player, String[] args) {
+        List<Grave> graves = plugin.getGraveManager().getByOwner(player.getUniqueId());
+        if (graves.isEmpty()) {
+            MessageService.send(player, plugin.getConfigManager().prefixed("none"));
+            return 0;
+        }
+        int index;
+        if (args.length < 2) {
+            index = plugin.getGraveManager().nearest(player).map(graves::indexOf).orElse(0) + 1;
+        } else {
+            index = isPositiveInt(args[1]) ? Integer.parseInt(args[1]) : 0;
+        }
+        if (index < 1 || index > graves.size()) {
+            MessageService.send(player, plugin.getConfigManager().prefixed("not-found"));
+            return 0;
+        }
+        return index;
     }
 
     private boolean list(CommandSender sender, String[] args) {
@@ -139,13 +209,9 @@ public class GravesCommand implements CommandExecutor, TabCompleter {
         }
 
         Grave grave = nearest.get();
-        Map<String, String> placeholders = plugin.getGraveManager().placeholders(grave, 1);
-        Location loc = grave.getLocation();
-        if (loc != null && loc.getWorld() != null && loc.getWorld().equals(player.getWorld())) {
-            placeholders.put("distance", String.valueOf((int) Math.round(player.getLocation().distance(loc))));
-        } else {
-            placeholders.put("distance", "?");
-        }
+        int index = plugin.getGraveManager().getByOwner(player.getUniqueId()).indexOf(grave) + 1;
+        Map<String, String> placeholders = plugin.getGraveManager().placeholders(grave, index);
+        placeholders.put("distance", plugin.getGraveManager().distance(player, grave));
         MessageService.send(player, plugin.getConfigManager().prefixed("locate"), placeholders);
         return true;
     }
@@ -160,42 +226,10 @@ public class GravesCommand implements CommandExecutor, TabCompleter {
             return true;
         }
 
-        List<Grave> graves = plugin.getGraveManager().getByOwner(player.getUniqueId());
-        if (graves.isEmpty()) {
-            MessageService.send(player, plugin.getConfigManager().prefixed("none"));
-            return true;
+        int index = ownGraveIndex(player, args);
+        if (index > 0) {
+            plugin.getTeleports().request(player, plugin.getGraveManager().getByOwner(player.getUniqueId()).get(index - 1), index);
         }
-
-        int index = 1;
-        if (args.length >= 2) {
-            try {
-                index = Integer.parseInt(args[1]);
-            } catch (NumberFormatException e) {
-                MessageService.send(player, plugin.getConfigManager().prefixed("not-found"));
-                return true;
-            }
-        }
-        if (index < 1 || index > graves.size()) {
-            MessageService.send(player, plugin.getConfigManager().prefixed("not-found"));
-            return true;
-        }
-
-        Grave grave = graves.get(index - 1);
-        Location location = grave.getLocation();
-        if (location == null) {
-            MessageService.send(player, plugin.getConfigManager().prefixed("not-found"));
-            return true;
-        }
-
-        int finalIndex = index;
-        SchedulerUtils.runAtLocation(plugin, location, () -> {
-            player.teleportAsync(location.clone().add(0, 1, 0)).thenAccept(success -> {
-                if (Boolean.TRUE.equals(success)) {
-                    MessageService.send(player, plugin.getConfigManager().prefixed("teleported"),
-                            plugin.getGraveManager().placeholders(grave, finalIndex));
-                }
-            });
-        });
         return true;
     }
 
@@ -209,27 +243,11 @@ public class GravesCommand implements CommandExecutor, TabCompleter {
             return true;
         }
 
-        List<Grave> graves = plugin.getGraveManager().getByOwner(player.getUniqueId());
-        if (graves.isEmpty()) {
-            MessageService.send(player, plugin.getConfigManager().prefixed("none"));
+        int index = ownGraveIndex(player, args);
+        if (index == 0) {
             return true;
         }
-
-        int index = 1;
-        if (args.length >= 2) {
-            try {
-                index = Integer.parseInt(args[1]);
-            } catch (NumberFormatException e) {
-                MessageService.send(player, plugin.getConfigManager().prefixed("not-found"));
-                return true;
-            }
-        }
-        if (index < 1 || index > graves.size()) {
-            MessageService.send(player, plugin.getConfigManager().prefixed("not-found"));
-            return true;
-        }
-
-        Grave grave = graves.get(index - 1);
+        Grave grave = plugin.getGraveManager().getByOwner(player.getUniqueId()).get(index - 1);
         Location location = grave.getLocation();
         if (location == null) {
             MessageService.send(player, plugin.getConfigManager().prefixed("not-found"));
@@ -249,6 +267,8 @@ public class GravesCommand implements CommandExecutor, TabCompleter {
         }
         if (args.length < 2) {
             sendHelpLine(sender, "admin list [player] [page]", "List all graves or a player's");
+            sendHelpLine(sender, "admin open <id>", "Look into any grave");
+            sendHelpLine(sender, "admin return <id>", "Give a grave back to its owner");
             sendHelpLine(sender, "admin remove <id>", "Remove a grave");
             sendHelpLine(sender, "admin tp <id>", "Teleport to any grave");
             sendHelpLine(sender, "admin convert axgraves [path]", "Import AxGraves data.json");
@@ -260,6 +280,8 @@ public class GravesCommand implements CommandExecutor, TabCompleter {
             case "list" -> adminList(sender, args);
             case "remove" -> adminRemove(sender, args);
             case "tp", "teleport" -> adminTp(sender, args);
+            case "open" -> adminOpen(sender, args);
+            case "return" -> adminReturn(sender, args);
             case "convert", "import" -> adminConvert(sender, args);
             default -> {
                 help(sender);
@@ -481,7 +503,8 @@ public class GravesCommand implements CommandExecutor, TabCompleter {
             return true;
         }
         Grave grave = graveOpt.get();
-        plugin.getGraveManager().removeGrave(grave, true, false);
+        plugin.getGraveManager().removeGrave(grave, GraveRemoveEvent.Reason.ADMIN, false);
+        plugin.getGraveManager().notifyRemoved(grave);
         Map<String, String> placeholders = plugin.getGraveManager().placeholders(grave, 1);
         MessageService.send(sender, plugin.getConfigManager().prefixed("admin-removed"), placeholders);
         return true;
@@ -501,20 +524,52 @@ public class GravesCommand implements CommandExecutor, TabCompleter {
             MessageService.send(player, plugin.getConfigManager().prefixed("not-found"));
             return true;
         }
-        Grave grave = graveOpt.get();
-        Location location = grave.getLocation();
-        if (location == null) {
+        plugin.getTeleports().teleport(player, graveOpt.get(), 1, true);
+        return true;
+    }
+
+    private boolean adminOpen(CommandSender sender, String[] args) {
+        if (!(sender instanceof Player player)) {
+            sender.sendMessage("Players only.");
+            return true;
+        }
+        if (args.length < 3) {
+            sender.sendMessage("Usage: /rexgraves admin open <id>");
+            return true;
+        }
+        Optional<Grave> grave = plugin.getGraveManager().get(args[2]);
+        if (grave.isEmpty()) {
             MessageService.send(player, plugin.getConfigManager().prefixed("not-found"));
             return true;
         }
-        SchedulerUtils.runAtLocation(plugin, location, () ->
-                player.teleportAsync(location.clone().add(0, 1, 0)).thenAccept(success -> {
-                    if (Boolean.TRUE.equals(success)) {
-                        MessageService.send(player, plugin.getConfigManager().prefixed("teleported"),
-                                plugin.getGraveManager().placeholders(grave, 1));
-                    }
-                })
-        );
+        plugin.getGraveManager().openGrave(player, grave.get(), false);
+        return true;
+    }
+
+    private boolean adminReturn(CommandSender sender, String[] args) {
+        if (args.length < 3) {
+            sender.sendMessage("Usage: /rexgraves admin return <id>");
+            return true;
+        }
+        Grave grave = plugin.getGraveManager().get(args[2]).orElse(null);
+        if (grave == null) {
+            MessageService.send(sender, plugin.getConfigManager().prefixed("not-found"));
+            return true;
+        }
+        Player owner = Bukkit.getPlayer(grave.getOwnerId());
+        Map<String, String> placeholders = plugin.getGraveManager().placeholders(grave, 1);
+        if (owner == null || owner.isDead()) {
+            MessageService.send(sender, plugin.getConfigManager().prefixed("return-offline"), placeholders);
+            return true;
+        }
+        SchedulerUtils.runForPlayer(plugin, owner, () -> {
+            boolean complete = plugin.getGraveManager().returnToOwner(owner, grave);
+            if (complete) {
+                MessageService.send(owner, plugin.getConfigManager().prefixed("returned"), placeholders);
+            }
+            MessageService.send(sender, plugin.getConfigManager().prefixed(complete ? "admin-returned" : "admin-returned-partial"),
+                    placeholders);
+        });
         return true;
     }
 
@@ -525,7 +580,7 @@ public class GravesCommand implements CommandExecutor, TabCompleter {
     @Override
     public @Nullable List<String> onTabComplete(@NotNull CommandSender sender, @NotNull Command command, @NotNull String alias, @NotNull String[] args) {
         if (args.length == 1) {
-            List<String> options = new ArrayList<>(Arrays.asList("help", "list", "locate", "tp", "compass"));
+            List<String> options = new ArrayList<>(Arrays.asList("help", "menu", "list", "locate", "track", "tp", "compass"));
             if (sender.hasPermission("rexgraves.reload")) {
                 options.add("reload");
             }
@@ -536,7 +591,7 @@ public class GravesCommand implements CommandExecutor, TabCompleter {
         }
 
         if (args.length == 2 && args[0].equalsIgnoreCase("admin") && sender.hasPermission("rexgraves.admin")) {
-            return filter(Arrays.asList("list", "remove", "tp", "convert"), args[1]);
+            return filter(Arrays.asList("list", "open", "return", "remove", "tp", "convert"), args[1]);
         }
 
         if (args.length == 3 && args[0].equalsIgnoreCase("admin") && args[1].equalsIgnoreCase("list")) {
@@ -562,14 +617,18 @@ public class GravesCommand implements CommandExecutor, TabCompleter {
         }
 
         if (args.length == 3 && args[0].equalsIgnoreCase("admin")
-                && (args[1].equalsIgnoreCase("remove") || args[1].equalsIgnoreCase("tp"))) {
+                && Set.of("remove", "tp", "open", "return").contains(args[1].toLowerCase(Locale.ROOT))
+                && sender.hasPermission("rexgraves.admin")) {
             return filter(plugin.getGraveManager().getAll().stream().map(Grave::getId).collect(Collectors.toList()), args[2]);
         }
 
-        if (args.length == 2 && (args[0].equalsIgnoreCase("tp") || args[0].equalsIgnoreCase("compass"))
+        if (args.length == 2 && Set.of("tp", "compass", "track").contains(args[0].toLowerCase(Locale.ROOT))
                 && sender instanceof Player player) {
             List<Grave> graves = plugin.getGraveManager().getByOwner(player.getUniqueId());
             List<String> indexes = new ArrayList<>();
+            if (args[0].equalsIgnoreCase("track")) {
+                indexes.add("off");
+            }
             for (int i = 1; i <= graves.size(); i++) {
                 indexes.add(String.valueOf(i));
             }

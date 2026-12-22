@@ -67,7 +67,7 @@ public class ConfigManager {
     }
 
     public int maxGravesPerPlayer() {
-        return Math.max(0, config.getInt("settings.max-graves-per-player", 3));
+        return Math.max(0, config.getInt("settings.max-graves-per-player", 0));
     }
 
     public boolean removeOldestWhenFull() {
@@ -246,5 +246,36 @@ public class ConfigManager {
             return "";
         }
         return raw.replace("<prefix>", prefix()).replace("{prefix}", prefix());
+    }
+
+    /** A player's killer may loot the grave right away. */
+    public boolean killerAccess() {
+        return config.getBoolean("settings.killer-access", false);
+    }
+
+    /** Seconds before expiry at which the owner is warned. */
+    public List<Long> expiryWarnings() {
+        return config.getLongList("settings.expiry-warnings");
+    }
+
+    public boolean trackAfterRespawn() {
+        return config.getBoolean("tracking.after-respawn", true);
+    }
+
+    public long teleportWarmupSeconds() {
+        return Math.max(0L, config.getLong("teleport.warmup-seconds", 0L));
+    }
+
+    public long teleportCooldownSeconds() {
+        return Math.max(0L, config.getLong("teleport.cooldown-seconds", 0L));
+    }
+
+    public boolean guiButtons() {
+        return config.getBoolean("gui.buttons", true);
+    }
+
+    /** Goes into SQL statements, so only letters, digits and underscores are kept. */
+    public String mysqlTablePrefix() {
+        return config.getString("storage.mysql.table-prefix", "rexgraves_").replaceAll("[^A-Za-z0-9_]", "");
     }
 }
