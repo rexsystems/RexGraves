@@ -168,7 +168,7 @@ try {
   bot.end()
   await server.stop()
   server.noErrors()
-  writeFileSync(CONFIG, readFileSync(CONFIG, 'utf8').replace(/type: yaml/, 'type: sqlite'))
+  writeFileSync(CONFIG, readFileSync(CONFIG, 'utf8').replace(/^  type: yaml/m, '  type: sqlite'))
   server = await start()
   check(server.log.some(l => l.includes('Imported 1 grave(s) from graves.yml')), 'YAML graves move to SQLite')
   check(existsSync('server/plugins/RexGraves/graves.yml.imported'), 'the YAML file is put away')
