@@ -15,7 +15,7 @@ try {
   await server.ask('rexgraves admin convert axgraves', /Imported 1 grave/)
   await sleep(1500)
   for (const type of ['armor_stand', 'interaction', 'text_display']) {
-    await server.ask(`execute if entity @e[type=${type}]`, /Test passed, count: 1\b/)
+    await server.ask(`execute if entity @e[type=${type}]`, /Test passed[,.] count: 1\b/i)
     check(true, `the grave has one ${type}`)
   }
   let id = (await server.ask('rexgraves admin list', /\(([0-9a-f]{8})\)/))[1]
@@ -25,7 +25,7 @@ try {
   server = await start()
   await sleep(3000)
   check((await server.ask('rexgraves admin list', /\(([0-9a-f]{8})\)/))[1] === id, 'the grave survives a restart')
-  await server.ask('execute if entity @e[type=text_display]', /Test passed, count: 1\b/)
+  await server.ask('execute if entity @e[type=text_display]', /Test passed[,.] count: 1\b/i)
   check(true, 'and its hologram is not doubled')
   await server.ask(`rexgraves admin remove ${id}`, /Removed grave/)
   await sleep(1000)

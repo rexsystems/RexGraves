@@ -13,8 +13,9 @@ async function join (username) {
   bot.on('kicked', reason => console.error(username, 'kicked', JSON.stringify(reason)))
   bot.said = []
   bot.bar = []
-  bot.on('message', (m, position) => (position === 'game_info' ? bot.bar : bot.said).push(m.toString()))
-  bot.on('actionBar', m => bot.bar.push(m.toString()))
+  bot.on('message', m => bot.said.push(m.toString()))
+  // Paper sends action bars in their own packet, which mineflayer does not turn into an event
+  bot._client.on('action_bar', packet => bot.bar.push(JSON.stringify(packet.text)))
   await new Promise((resolve, reject) => {
     bot.once('spawn', resolve)
     setTimeout(() => reject(new Error(username + ' did not spawn')), 60000).unref()
@@ -91,8 +92,8 @@ try {
   let grave = await die(bot)
   check(Object.keys(carried(bot)).length === 0, 'nothing is left after dying')
   await heard(bot, 'Follow the arrow')
-  await until('distance in the action bar', () => bot.bar.some(m => /[↑↗→↘↓↙←↖] \d+m/.test(m)))
-  check(true, 'the action bar points to the grave: ' + bot.bar.at(-1))
+  await until('distance in the action bar', () => bot.bar.some(m => /[↑↗→↘↓↙←↖]/.test(m) && /\d+m/.test(m)))
+  check(true, 'the action bar points to the grave')
 
   // ---- somebody else
   const other = await join('Other')
