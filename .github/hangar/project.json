@@ -1,0 +1,26 @@
+{
+  "name": "RexGraves",
+  "repo": "rexsystems/RexGraves",
+  "description": "Modern death graves for Paper, Purpur, and Folia",
+  "category": "gameplay",
+  "keywords": [
+    "graves",
+    "death",
+    "chest",
+    "items"
+  ],
+  "tags": [
+    "SUPPORTS_FOLIA"
+  ],
+  "files": [
+    {
+      "glob": "target/*.jar",
+      "platforms": [
+        "PAPER"
+      ]
+    }
+  ],
+  "min_versions": {
+    "PAPER": "1.20.4"
+  }
+}
