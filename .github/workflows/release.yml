@@ -66,7 +66,7 @@ jobs:
           echo "path=$JAR" >> "$GITHUB_OUTPUT"
           echo "Built JAR: $JAR"
 
-      - name: Publish to GitHub Release & Modrinth
+      - name: Publish to GitHub Release
         uses: Kir-Antipov/mc-publish@v3.3
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -75,10 +75,6 @@ jobs:
           github-draft: false
           github-prerelease: false
 
-          modrinth-id: rexgraves
-          modrinth-token: ${{ secrets.MODRINTH_TOKEN }}
-          modrinth-featured: true
-          modrinth-unfeature-mode: subset
 
           name: RexGraves ${{ steps.version.outputs.version }}
           version: ${{ steps.version.outputs.version }}
