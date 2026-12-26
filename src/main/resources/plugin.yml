@@ -7,6 +7,10 @@ authors: [RexSystems]
 description: Modern death graves for Paper servers
 website: https://rexsystems.me
 softdepend: [PlaceholderAPI]
+# Downloaded by the server from Maven Central, so the jar stays small
+libraries:
+  - org.xerial:sqlite-jdbc:3.46.1.3
+  - com.mysql:mysql-connector-j:9.1.0
 
 commands:
   rexgraves:
